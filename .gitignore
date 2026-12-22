@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+
+# Media, datasets & generated 3D outputs
+data/
+input/
+output/
+workspace/
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+*.ply
+*.obj
+*.mtl
+*.stl
+*.step
+*.stp
+*.glb
+*.gltf
+*.blend
+*.blend1
+*.db
+*.db-shm
+*.db-wal
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+secrets.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

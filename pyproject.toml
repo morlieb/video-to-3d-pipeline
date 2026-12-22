@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-to-3d-pipeline"
+version = "0.1.0"
+description = "Configurable Video-to-3D photogrammetry pipeline with selectable Blender and CAD exports (CPU & GPU compatible)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "PyYAML>=6.0",
+    "trimesh>=4.0",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+vision = [
+    "opencv-python-headless>=4.9",
+]
+cad = [
+    "cadquery>=2.4",
+]
+repair = [
+    "pymeshlab>=2023.12",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+v3d = "v3d.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

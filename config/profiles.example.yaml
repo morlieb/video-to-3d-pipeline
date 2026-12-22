@@ -1,0 +1,47 @@
+# Example profile configuration for video-to-3d-pipeline (v3d)
+# Copy to config/profiles.local.yaml if you want custom defaults.
+
+profiles:
+  fast-preview:
+    description: "Quick CPU-friendly preview for checking video coverage and camera tracking."
+    fps: 1.0
+    max_frames: 45
+    max_image_size: 1280
+    matcher: sequential
+    openmvs_resolution_level: 2
+    texture_size: 2048
+    decimate_target_faces: 50000
+    formats: ["glb", "ply"]
+
+  object-color:
+    description: "Single object in full color with high-resolution textures for Blender/Web."
+    fps: 1.5
+    max_frames: 90
+    max_image_size: 1920
+    matcher: exhaustive
+    openmvs_resolution_level: 1
+    texture_size: 4096
+    decimate_target_faces: 0
+    formats: ["glb", "obj", "ply", "blend"]
+
+  scene-blender:
+    description: "Full-color scene tuned for Blender viewing (use lower max_frames on CPU-only hosts)."
+    fps: 1.5
+    max_frames: 120
+    max_image_size: 1920
+    matcher: sequential
+    openmvs_resolution_level: 1
+    texture_size: 4096
+    decimate_target_faces: 0
+    formats: ["glb", "obj", "ply", "blend"]
+
+  object-cad:
+    description: "Dimensionally scaled, watertight single-object mesh for CAD/3D printing (STL/STEP)."
+    fps: 2.0
+    max_frames: 100
+    max_image_size: 1920
+    matcher: exhaustive
+    openmvs_resolution_level: 1
+    texture_size: 2048
+    decimate_target_faces: 120000
+    formats: ["stl", "step", "obj"]
