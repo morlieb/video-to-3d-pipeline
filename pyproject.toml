@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "video-to-3d-pipeline"
-version = "0.2.0"
-description = "Configurable Video-to-3D photogrammetry pipeline with selectable Blender and CAD exports (CPU & GPU compatible)."
+version = "0.3.0"
+description = "Configurable Video/Images-to-3D photogrammetry pipeline and desktop GUI (Windows & Linux)."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
@@ -26,12 +26,16 @@ cad = [
 repair = [
     "pymeshlab>=2023.12",
 ]
+build = [
+    "pyinstaller>=6.0",
+]
 dev = [
     "pytest>=8.0",
 ]
 
 [project.scripts]
 v3d = "v3d.cli:main"
+v3d-gui = "v3d.gui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

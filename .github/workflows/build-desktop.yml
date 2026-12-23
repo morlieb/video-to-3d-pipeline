@@ -1,0 +1,52 @@
+name: Build Desktop Apps (Windows & Linux)
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: v3d-studio-windows
+            binary_path: dist/v3d-studio.exe
+          - os: ubuntu-latest
+            artifact_name: v3d-studio-linux
+            binary_path: dist/v3d-studio
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Tk on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-tk
+
+      - name: Install package and PyInstaller
+        run: |
+          python -m pip install --upgrade pip wheel
+          python -m pip install -e ".[build]"
+
+      - name: Build standalone executable
+        run: |
+          pyinstaller --noconfirm --onefile --windowed \
+            --name v3d-studio \
+            --paths src \
+            scripts/launch_gui.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.binary_path }}
