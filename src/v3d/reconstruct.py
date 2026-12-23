@@ -47,14 +47,22 @@ def _run(cmd: list[str], cwd: Optional[Path] = None) -> None:
     subprocess.run(cmd, check=True, cwd=str(cwd) if cwd else None, env=env)
 
 
-def _colmap_supports_use_gpu() -> bool:
-    """Detect older/newer COLMAP CLI flag compatibility."""
+def _colmap_help_text(subcommand: str) -> str:
     if not shutil.which("colmap"):
-        return False
+        return ""
+    env = os.environ.copy()
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
     res = subprocess.run(
-        ["colmap", "feature_extractor", "--help"], capture_output=True, text=True
+        ["colmap", subcommand, "--help"], capture_output=True, text=True, env=env
     )
-    return "use_gpu" in (res.stdout + res.stderr)
+    return (res.stdout or "") + (res.stderr or "")
+
+
+def _pick_colmap_option(help_text: str, *candidates: str) -> Optional[str]:
+    for cand in candidates:
+        if cand in help_text:
+            return cand
+    return None
 
 
 def run_colmap_sfm(
@@ -65,7 +73,7 @@ def run_colmap_sfm(
     max_num_features: int = 12288,
     threads: Optional[int] = None,
 ) -> Path:
-    """Run COLMAP sparse reconstruction and undistortion."""
+    """Run COLMAP sparse reconstruction and undistortion (3.x and 4.x compatible)."""
     if not shutil.which("colmap"):
         raise RuntimeError("colmap not found in PATH.")
 
@@ -77,6 +85,7 @@ def run_colmap_sfm(
     use_gpu = 1 if has_nvidia_gpu() else 0
     num_threads = threads or os.cpu_count() or 4
 
+    fe_help = _colmap_help_text("feature_extractor")
     extract_cmd = [
         "colmap",
         "feature_extractor",
@@ -88,39 +97,33 @@ def run_colmap_sfm(
         "1",
         "--ImageReader.camera_model",
         "OPENCV",
-        "--SiftExtraction.max_image_size",
-        str(max_image_size),
-        "--SiftExtraction.max_num_features",
-        str(max_num_features),
-        "--SiftExtraction.num_threads",
-        str(num_threads),
     ]
-    if _colmap_supports_use_gpu():
-        extract_cmd += ["--SiftExtraction.use_gpu", str(use_gpu)]
+    for flag, value in (
+        (_pick_colmap_option(fe_help, "FeatureExtraction.max_image_size", "SiftExtraction.max_image_size", "ImageReader.max_image_size"), str(max_image_size)),
+        (_pick_colmap_option(fe_help, "SiftExtraction.max_num_features", "FeatureExtraction.max_num_features"), str(max_num_features)),
+        (_pick_colmap_option(fe_help, "FeatureExtraction.num_threads", "SiftExtraction.num_threads"), str(num_threads)),
+        (_pick_colmap_option(fe_help, "FeatureExtraction.use_gpu", "SiftExtraction.use_gpu"), str(use_gpu)),
+    ):
+        if flag:
+            extract_cmd += [f"--{flag}", value]
     _run(extract_cmd)
 
-    if matcher == "exhaustive":
-        match_cmd = [
-            "colmap",
-            "exhaustive_matcher",
-            "--database_path",
-            str(db_path),
-            "--SiftMatching.num_threads",
-            str(num_threads),
-        ]
-    else:
-        match_cmd = [
-            "colmap",
-            "sequential_matcher",
-            "--database_path",
-            str(db_path),
-            "--SequentialMatching.overlap",
-            "16",
-            "--SiftMatching.num_threads",
-            str(num_threads),
-        ]
-    if _colmap_supports_use_gpu():
-        match_cmd += ["--SiftMatching.use_gpu", str(use_gpu)]
+    matcher_cmd_name = "exhaustive_matcher" if matcher == "exhaustive" else "sequential_matcher"
+    fm_help = _colmap_help_text(matcher_cmd_name)
+    match_cmd = [
+        "colmap",
+        matcher_cmd_name,
+        "--database_path",
+        str(db_path),
+    ]
+    if matcher != "exhaustive":
+        match_cmd += ["--SequentialMatching.overlap", "16"]
+    for flag, value in (
+        (_pick_colmap_option(fm_help, "FeatureMatching.num_threads", "SiftMatching.num_threads"), str(num_threads)),
+        (_pick_colmap_option(fm_help, "FeatureMatching.use_gpu", "SiftMatching.use_gpu"), str(use_gpu)),
+    ):
+        if flag:
+            match_cmd += [f"--{flag}", value]
     _run(match_cmd)
 
     _run(

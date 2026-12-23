@@ -544,7 +544,11 @@ def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--cli":
         from .cli import main as cli_main
 
-        return cli_main(sys.argv[2:])
+        try:
+            return cli_main(sys.argv[2:])
+        except Exception as exc:
+            print(f"[fehler] {exc}", file=sys.stderr, flush=True)
+            return 1
     app = V3DStudioApp()
     app.mainloop()
     return 0
