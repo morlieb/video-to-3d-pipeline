@@ -115,7 +115,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         work_dir=work_dir,
         matcher=matcher,
         max_image_size=max_image_size,
+        max_num_features=profile.max_num_features,
         openmvs_resolution_level=profile.openmvs_resolution_level,
+        number_views_fuse=profile.number_views_fuse,
+        decimate=profile.decimate,
         texture_size=profile.texture_size,
     )
     print(f"Reconstruction backend used: {result.backend}")

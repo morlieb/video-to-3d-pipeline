@@ -42,7 +42,9 @@ def _find_openmvs_bin(name: str) -> Optional[str]:
 
 def _run(cmd: list[str], cwd: Optional[Path] = None) -> None:
     print(f"[cmd] {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True, cwd=str(cwd) if cwd else None)
+    env = os.environ.copy()
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    subprocess.run(cmd, check=True, cwd=str(cwd) if cwd else None, env=env)
 
 
 def _colmap_supports_use_gpu() -> bool:
@@ -60,6 +62,7 @@ def run_colmap_sfm(
     work_dir: Path,
     matcher: str = "sequential",
     max_image_size: int = 1920,
+    max_num_features: int = 12288,
     threads: Optional[int] = None,
 ) -> Path:
     """Run COLMAP sparse reconstruction and undistortion."""
@@ -87,6 +90,8 @@ def run_colmap_sfm(
         "OPENCV",
         "--SiftExtraction.max_image_size",
         str(max_image_size),
+        "--SiftExtraction.max_num_features",
+        str(max_num_features),
         "--SiftExtraction.num_threads",
         str(num_threads),
     ]
@@ -110,7 +115,7 @@ def run_colmap_sfm(
             "--database_path",
             str(db_path),
             "--SequentialMatching.overlap",
-            "12",
+            "16",
             "--SiftMatching.num_threads",
             str(num_threads),
         ]
@@ -167,7 +172,10 @@ def run_reconstruction(
     work_dir: Path,
     matcher: str = "sequential",
     max_image_size: int = 1920,
+    max_num_features: int = 12288,
     openmvs_resolution_level: int = 1,
+    number_views_fuse: int = 2,
+    decimate: float = 1.0,
     texture_size: int = 4096,
 ) -> ReconstructionResult:
     """Run full reconstruction using the best available backend on this host."""
@@ -176,13 +184,13 @@ def run_reconstruction(
         work_dir=work_dir,
         matcher=matcher,
         max_image_size=max_image_size,
+        max_num_features=max_num_features,
     )
 
     # Prefer OpenMVS when installed (supports CPU-only dense MVS + texturing)
     interface_bin = _find_openmvs_bin("InterfaceCOLMAP")
     densify_bin = _find_openmvs_bin("DensifyPointCloud")
     mesh_bin = _find_openmvs_bin("ReconstructMesh")
-    refine_bin = _find_openmvs_bin("RefineMesh")
     texture_bin = _find_openmvs_bin("TextureMesh")
 
     if interface_bin and densify_bin and mesh_bin and texture_bin:
@@ -208,6 +216,8 @@ def run_reconstruction(
                 str(mvs_dir / "scene_dense.mvs"),
                 "--resolution-level",
                 str(openmvs_resolution_level),
+                "--number-views-fuse",
+                str(number_views_fuse),
                 "--max-threads",
                 str(os.cpu_count() or 4),
             ],
@@ -219,6 +229,8 @@ def run_reconstruction(
                 str(mvs_dir / "scene_dense.mvs"),
                 "-o",
                 str(mvs_dir / "scene_mesh.ply"),
+                "--max-threads",
+                str(os.cpu_count() or 4),
             ],
             cwd=mvs_dir,
         )
@@ -236,7 +248,9 @@ def run_reconstruction(
                 "--resolution-level",
                 str(openmvs_resolution_level),
                 "--decimate",
-                "0.5",
+                str(decimate),
+                "--max-texture-size",
+                str(texture_size),
                 "--max-threads",
                 str(os.cpu_count() or 4),
             ],

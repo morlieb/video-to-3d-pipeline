@@ -1,4 +1,4 @@
-"""Headless Blender export helper for .blend scenes and GLB/OBJ packaging."""
+"""Headless Blender export helper for self-contained .blend and embedded-texture .glb scenes."""
 
 from __future__ import annotations
 
@@ -19,8 +19,10 @@ input_path = argv[0]
 output_blend = argv[1] if argv[1] != "-" else None
 output_glb = argv[2] if argv[2] != "-" else None
 
-# Reset scene
-bpy.ops.wm.read_factory_settings(use_empty=True)
+# Keep default UI screens so viewport shading can be set to MATERIAL preview
+bpy.ops.wm.read_factory_settings(use_empty=False)
+for obj in list(bpy.data.objects):
+    bpy.data.objects.remove(obj, do_unlink=True)
 
 ext = os.path.splitext(input_path)[1].lower()
 if ext == ".obj":
@@ -34,20 +36,19 @@ elif ext == ".stl":
 else:
     raise ValueError(f"Unsupported import extension for Blender: {ext}")
 
-# Ensure smooth camera & neutral lighting for inspection
+# Ensure neutral studio world & camera for immediate inspection
 scene = bpy.context.scene
 scene.render.engine = "CYCLES"
 scene.cycles.device = "CPU"
 
-world = bpy.data.worlds.new("StudioWorld")
+world = scene.world or bpy.data.worlds.new("StudioWorld")
 scene.world = world
-world.use_nodes = True
-bg = world.node_tree.nodes.get("Background")
-if bg:
-    bg.inputs[0].default_value = (0.18, 0.18, 0.18, 1.0)
-    bg.inputs[1].default_value = 1.0
+if getattr(world, "node_tree", None):
+    bg = world.node_tree.nodes.get("Background")
+    if bg:
+        bg.inputs[0].default_value = (0.85, 0.85, 0.85, 1.0)
+        bg.inputs[1].default_value = 1.2
 
-# Add a basic camera looking at origin if none exists
 if not any(obj.type == "CAMERA" for obj in scene.objects):
     cam_data = bpy.data.cameras.new("PreviewCamera")
     cam_obj = bpy.data.objects.new("PreviewCamera", cam_data)
@@ -56,16 +57,30 @@ if not any(obj.type == "CAMERA" for obj in scene.objects):
     cam_obj.rotation_euler = (1.1, 0.0, 0.785)
     scene.camera = cam_obj
 
-# Pack external textures so .blend is self-contained
+# Default all 3D viewports to Material Preview so textures are visible immediately
+for screen in bpy.data.screens:
+    for area in screen.areas:
+        if area.type == "VIEW_3D":
+            for space in area.spaces:
+                if space.type == "VIEW_3D":
+                    space.shading.type = "MATERIAL"
+                    space.shading.use_scene_lights = False
+                    space.shading.use_scene_world = False
+
+# Pack external textures so neither .blend nor .glb ever opens magenta/missing
 try:
     bpy.ops.file.pack_all()
 except Exception:
     pass
 
 if output_glb:
-    bpy.ops.export_scene.gltf(filepath=output_glb, export_format="GLB")
+    bpy.ops.export_scene.gltf(
+        filepath=output_glb,
+        export_format="GLB",
+        export_image_format="AUTO",
+    )
 if output_blend:
-    bpy.ops.wm.save_as_mainfile(filepath=output_blend)
+    bpy.ops.wm.save_as_mainfile(filepath=output_blend, compress=True)
 """
 
 
@@ -74,7 +89,7 @@ def run_blender_export(
     output_blend: Optional[Path] = None,
     output_glb: Optional[Path] = None,
 ) -> dict:
-    """Invoke headless Blender to create a self-contained .blend and/or .glb."""
+    """Invoke headless Blender to create a self-contained .blend and/or embedded-texture .glb."""
     blender_bin = shutil.which("blender")
     if not blender_bin:
         raise RuntimeError("blender not found in PATH.")

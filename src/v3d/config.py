@@ -19,11 +19,14 @@ class Profile:
     fps: float = 1.5
     max_frames: int = 90
     max_image_size: int = 1920
+    max_num_features: int = 12288
     matcher: str = "sequential"  # sequential | exhaustive
     openmvs_resolution_level: int = 1
+    number_views_fuse: int = 2
+    decimate: float = 1.0
     texture_size: int = 4096
     decimate_target_faces: int = 0
-    formats: List[str] = field(default_factory=lambda: ["glb", "obj", "ply"])
+    formats: List[str] = field(default_factory=lambda: ["glb", "ply"])
 
 
 DEFAULT_PROFILES: Dict[str, Profile] = {
@@ -33,8 +36,11 @@ DEFAULT_PROFILES: Dict[str, Profile] = {
         fps=1.0,
         max_frames=45,
         max_image_size=1280,
+        max_num_features=8192,
         matcher="sequential",
         openmvs_resolution_level=2,
+        number_views_fuse=3,
+        decimate=0.5,
         texture_size=2048,
         decimate_target_faces=50000,
         formats=["glb", "ply"],
@@ -45,23 +51,44 @@ DEFAULT_PROFILES: Dict[str, Profile] = {
         fps=1.5,
         max_frames=90,
         max_image_size=1920,
+        max_num_features=12288,
         matcher="exhaustive",
         openmvs_resolution_level=1,
+        number_views_fuse=2,
+        decimate=1.0,
         texture_size=4096,
         decimate_target_faces=0,
         formats=["glb", "obj", "ply", "blend"],
     ),
     "scene-blender": Profile(
         name="scene-blender",
-        description="Full-color scene tuned for Blender viewing.",
+        description="Full-color scene tuned for Blender viewing on CPU hosts.",
         fps=1.5,
         max_frames=120,
         max_image_size=1920,
+        max_num_features=16384,
         matcher="sequential",
         openmvs_resolution_level=1,
+        number_views_fuse=2,
+        decimate=0.8,
         texture_size=4096,
         decimate_target_faces=0,
-        formats=["glb", "obj", "ply", "blend"],
+        formats=["glb", "ply", "blend"],
+    ),
+    "scene-4k-max": Profile(
+        name="scene-4k-max",
+        description="Complex 4K scene at maximum quality. Needs 16-32 GiB RAM (or large swap) at level 0.",
+        fps=2.0,
+        max_frames=180,
+        max_image_size=3840,
+        max_num_features=24576,
+        matcher="sequential",
+        openmvs_resolution_level=1,
+        number_views_fuse=2,
+        decimate=1.0,
+        texture_size=4096,
+        decimate_target_faces=0,
+        formats=["glb", "ply", "blend"],
     ),
     "object-cad": Profile(
         name="object-cad",
@@ -69,11 +96,14 @@ DEFAULT_PROFILES: Dict[str, Profile] = {
         fps=2.0,
         max_frames=100,
         max_image_size=1920,
+        max_num_features=16384,
         matcher="exhaustive",
-        openmvs_resolution_level=1,
+        openmvs_resolution_level=0,
+        number_views_fuse=2,
+        decimate=1.0,
         texture_size=2048,
-        decimate_target_faces=120000,
-        formats=["stl", "step", "obj"],
+        decimate_target_faces=150000,
+        formats=["stl", "step", "glb"],
     ),
 }
 
@@ -101,7 +131,6 @@ def parse_formats(raw: Optional[str], default: List[str]) -> List[str]:
             f"Unsupported format(s): {', '.join(invalid)}. "
             f"Supported: {', '.join(SUPPORTED_FORMATS)}"
         )
-    # Preserve order while deduplicating
     seen = set()
     result = []
     for item in items:
