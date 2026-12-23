@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 
 from . import __version__
@@ -26,6 +26,7 @@ from .system_info import inspect_environment
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+STALE_UPLOAD_MAX_AGE_SEC = 24 * 3600
 
 DATA_ROOT = Path(os.environ.get("V3D_OUTPUT_ROOT", Path.cwd() / "output")).resolve()
 DATA_ROOT.mkdir(parents=True, exist_ok=True)
@@ -36,6 +37,76 @@ app = FastAPI(title="v3d Web Studio", version=__version__)
 
 _lock = threading.Lock()
 _active_procs: Dict[str, subprocess.Popen[str]] = {}
+
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
+def _cleanup_on_startup() -> None:
+    """Clean stale partial uploads and mark orphaned running jobs as failed."""
+    now = time.time()
+    for entry in UPLOADS_ROOT.iterdir():
+        try:
+            if entry.is_dir() and (now - entry.stat().st_mtime) > STALE_UPLOAD_MAX_AGE_SEC:
+                shutil.rmtree(entry, ignore_errors=True)
+        except Exception:
+            pass
+    for entry in DATA_ROOT.iterdir():
+        if not entry.is_dir() or entry.name.startswith("_"):
+            continue
+        meta_file = entry / "job.json"
+        if not meta_file.exists():
+            continue
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if meta.get("status") == "running":
+                meta["status"] = "failed"
+                meta["error"] = "Interrupted by server restart or out-of-memory kill."
+                meta["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                _write_meta(entry, meta)
+        except Exception:
+            pass
+
+
+def _validate_opt_int(raw: str, name: str, min_val: int, max_val: int) -> str:
+    s = raw.strip()
+    if not s:
+        return ""
+    try:
+        v = int(s)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Ungültiger Integer-Wert für {name}.")
+    if v < min_val or v > max_val:
+        raise HTTPException(status_code=400, detail=f"{name} muss zwischen {min_val} und {max_val} liegen.")
+    return str(v)
+
+
+def _validate_opt_float(raw: str, name: str, min_val: float, max_val: float) -> str:
+    s = raw.strip()
+    if not s:
+        return ""
+    try:
+        v = float(s)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Ungültiger Zahlenwert für {name}.")
+    if v < min_val or v > max_val:
+        raise HTTPException(status_code=400, detail=f"{name} muss zwischen {min_val} und {max_val} liegen.")
+    return str(v)
+
+
+def _child_preexec_oom() -> None:
+    """On Linux, bias the OOM killer toward the worker job rather than the web server."""
+    try:
+        with open("/proc/self/oom_score_adj", "w", encoding="utf-8") as f:
+            f.write("500")
+    except Exception:
+        pass
 
 
 def _safe_upload_dir(upload_id: str) -> Path:
@@ -66,6 +137,24 @@ def _launch_job_from_dir(
     decimate: str = "",
     drop_blurry: str = "0.0",
 ) -> Dict[str, Any]:
+    with _lock:
+        if _active_procs:
+            active_id = next(iter(_active_procs.keys()))
+            raise HTTPException(
+                status_code=409,
+                detail=f"Es läuft bereits ein Auftrag ({active_id}). Bitte erst abwarten oder stoppen.",
+            )
+
+    axis_clean = axis.strip() if axis.strip() in ("max", "x", "y", "z") else "max"
+    target_mm_clean = _validate_opt_float(target_size_mm, "target_size_mm", 0.1, 100000.0)
+    max_frames_clean = _validate_opt_int(max_frames, "max_frames", 4, 1000)
+    max_image_size_clean = _validate_opt_int(max_image_size, "max_image_size", 320, 7680)
+    max_num_features_clean = _validate_opt_int(max_num_features, "max_num_features", 1024, 65536)
+    openmvs_level_clean = _validate_opt_int(openmvs_level, "openmvs_level", 0, 4)
+    texture_size_clean = _validate_opt_int(texture_size, "texture_size", 512, 16384)
+    decimate_clean = _validate_opt_float(decimate, "decimate", 0.05, 1.0)
+    drop_blurry_clean = _validate_opt_float(drop_blurry, "drop_blurry", 0.0, 80.0)
+
     cmd = [
         sys.executable,
         "-m",
@@ -83,15 +172,15 @@ def _launch_job_from_dir(
         ",".join(fmt_list),
     ]
     for flag, val in (
-        ("--target-size-mm", target_size_mm.strip()),
-        ("--axis", axis.strip() if target_size_mm.strip() else ""),
-        ("--max-frames", max_frames.strip()),
-        ("--max-image-size", max_image_size.strip()),
-        ("--max-num-features", max_num_features.strip()),
-        ("--openmvs-level", openmvs_level.strip()),
-        ("--texture-size", texture_size.strip()),
-        ("--decimate", decimate.strip()),
-        ("--drop-blurry", drop_blurry.strip() if input_target.is_dir() else ""),
+        ("--target-size-mm", target_mm_clean),
+        ("--axis", axis_clean if target_mm_clean else ""),
+        ("--max-frames", max_frames_clean),
+        ("--max-image-size", max_image_size_clean),
+        ("--max-num-features", max_num_features_clean),
+        ("--openmvs-level", openmvs_level_clean),
+        ("--texture-size", texture_size_clean),
+        ("--decimate", decimate_clean),
+        ("--drop-blurry", drop_blurry_clean if input_target.is_dir() else ""),
     ):
         if val:
             cmd += [flag, val]
@@ -113,22 +202,30 @@ def _launch_job_from_dir(
     def runner() -> None:
         env = os.environ.copy()
         env.setdefault("QT_QPA_PLATFORM", "offscreen")
+        env.setdefault("PYTHONUNBUFFERED", "1")
+        env.setdefault("MALLOC_ARENA_MAX", "2")
+        popen_kwargs: Dict[str, Any] = {
+            "stdout": None,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "env": env,
+            "start_new_session": True,
+        }
+        if os.name == "posix":
+            popen_kwargs["preexec_fn"] = _child_preexec_oom
         with log_path.open("w", encoding="utf-8") as lf:
             lf.write(f"$ {' '.join(cmd)}\n\n")
             lf.flush()
+            popen_kwargs["stdout"] = lf
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=lf,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    env=env,
-                )
+                proc = subprocess.Popen(cmd, **popen_kwargs)
                 with _lock:
                     _active_procs[job_id] = proc
                 rc = proc.wait()
                 meta["status"] = "done" if rc == 0 else "failed"
                 meta["exit_code"] = rc
+                if rc in (-9, 137):
+                    meta["error"] = "Terminated by OOM killer or SIGKILL (reduce resolution/frames or increase RAM/swap)."
                 lf.write(f"\n[fertig] Exit-Code: {rc}\n")
             except Exception as exc:
                 meta["status"] = "failed"
@@ -151,6 +248,13 @@ def api_upload_init(
     profile: str = Form("object-color"),
     formats: str = Form("glb,blend,stl"),
 ) -> Dict[str, Any]:
+    with _lock:
+        if _active_procs:
+            active_id = next(iter(_active_procs.keys()))
+            raise HTTPException(
+                status_code=409,
+                detail=f"Es läuft bereits ein Auftrag ({active_id}). Bitte erst abwarten oder stoppen.",
+            )
     if mode not in ("object", "scene"):
         raise HTTPException(status_code=400, detail="Ungültiger Modus.")
     if profile not in DEFAULT_PROFILES:
@@ -339,13 +443,18 @@ def _read_job_meta(job_dir: Path) -> Dict[str, Any]:
 
 
 def _write_meta(job_dir: Path, meta: Dict[str, Any]) -> None:
-    (job_dir / "job.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    target = job_dir / "job.json"
+    tmp = job_dir / "job.json.tmp"
+    tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+_cleanup_on_startup()
 
 
 @app.get("/api/system")
 def api_system() -> Dict[str, Any]:
     info = inspect_environment()
-    info["ram_avail_gb"] = _mem_avail_gb()
     info["disk_free_gb"] = _disk_free_gb(DATA_ROOT)
     info["version"] = __version__
     info["supported_formats"] = list(SUPPORTED_FORMATS)
@@ -430,83 +539,25 @@ async def api_create_job(
         raise HTTPException(status_code=400, detail="Keine unterstützte Video- oder Bilddatei gefunden.")
 
     input_target = saved_paths[0] if (len(saved_paths) == 1 and saved_paths[0].suffix.lower() in VIDEO_EXTS) else input_dir
-
-    cmd = [
-        sys.executable,
-        "-m",
-        "v3d.cli",
-        "run",
-        "-i",
-        str(input_target),
-        "-o",
-        str(job_dir),
-        "--mode",
-        mode,
-        "--profile",
-        profile,
-        "--formats",
-        ",".join(fmt_list),
-    ]
-    for flag, val in (
-        ("--target-size-mm", target_size_mm.strip()),
-        ("--axis", axis.strip() if target_size_mm.strip() else ""),
-        ("--max-frames", max_frames.strip()),
-        ("--max-image-size", max_image_size.strip()),
-        ("--max-num-features", max_num_features.strip()),
-        ("--openmvs-level", openmvs_level.strip()),
-        ("--texture-size", texture_size.strip()),
-        ("--decimate", decimate.strip()),
-        ("--drop-blurry", drop_blurry.strip() if input_target == input_dir else ""),
-    ):
-        if val:
-            cmd += [flag, val]
-
-    meta: Dict[str, Any] = {
-        "id": job_id,
-        "name": name.strip() or job_id,
-        "status": "running",
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-        "input_type": "video" if input_target.is_file() else f"images ({len(saved_paths)})",
-        "mode": mode,
-        "profile": profile,
-        "formats": fmt_list,
-    }
-    _write_meta(job_dir, meta)
-
-    log_path = job_dir / "job.log"
-
-    def runner() -> None:
-        env = os.environ.copy()
-        env.setdefault("QT_QPA_PLATFORM", "offscreen")
-        with log_path.open("w", encoding="utf-8") as lf:
-            lf.write(f"$ {' '.join(cmd)}\n\n")
-            lf.flush()
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=lf,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    env=env,
-                )
-                with _lock:
-                    _active_procs[job_id] = proc
-                rc = proc.wait()
-                meta["status"] = "done" if rc == 0 else "failed"
-                meta["exit_code"] = rc
-                lf.write(f"\n[fertig] Exit-Code: {rc}\n")
-            except Exception as exc:
-                meta["status"] = "failed"
-                meta["error"] = str(exc)
-                lf.write(f"\n[fehler] {exc}\n")
-            finally:
-                with _lock:
-                    _active_procs.pop(job_id, None)
-                meta["finished_at"] = datetime.now().isoformat(timespec="seconds")
-                _write_meta(job_dir, meta)
-
-    threading.Thread(target=runner, daemon=True).start()
-    return meta
+    return _launch_job_from_dir(
+        job_id=job_id,
+        job_dir=job_dir,
+        input_target=input_target,
+        saved_count=len(saved_paths),
+        name=name,
+        mode=mode,
+        profile=profile,
+        fmt_list=fmt_list,
+        target_size_mm=target_size_mm,
+        axis=axis,
+        max_frames=max_frames,
+        max_image_size=max_image_size,
+        max_num_features=max_num_features,
+        openmvs_level=openmvs_level,
+        texture_size=texture_size,
+        decimate=decimate,
+        drop_blurry=drop_blurry,
+    )
 
 
 @app.get("/api/jobs/{job_id}/log")
@@ -612,7 +663,7 @@ INDEX_HTML = r"""<!doctype html>
   <header>
     <div>
       <h1>v3d Web Studio</h1>
-      <div class="sub">Private Photogrammetrie-Pipeline auf deinem Proxmox-Host</div>
+      <div class="sub">Private Photogrammetrie-Pipeline auf deinem Server</div>
     </div>
     <button class="btn btn-sec" onclick="loadSystem()">↻ Status aktualisieren</button>
   </header>
@@ -690,7 +741,7 @@ INDEX_HTML = r"""<!doctype html>
     </details>
 
     <div class="row" style="margin-top:14px">
-      <button id="startBtn" class="btn" onclick="startJob()">▶ Auf Proxmox starten</button>
+      <button id="startBtn" class="btn" onclick="startJob()">▶ Rekonstruktion starten</button>
       <span id="startMsg" class="sub"></span>
     </div>
   </div>

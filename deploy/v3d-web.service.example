@@ -1,0 +1,25 @@
+[Unit]
+Description=v3d Web Studio (Private Photogrammetry Web UI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<USER>
+WorkingDirectory=/opt/video-to-3d-pipeline
+Environment=QT_QPA_PLATFORM=offscreen
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=V3D_WEB_HOST=0.0.0.0
+Environment=V3D_WEB_PORT=8090
+Environment=V3D_OUTPUT_ROOT=/opt/video-to-3d-pipeline/output
+Environment=PATH=/opt/video-to-3d-pipeline/.venv/bin:/usr/local/bin/OpenMVS:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/video-to-3d-pipeline/.venv/bin/v3d-web
+Restart=always
+RestartSec=3
+# Keep the web server alive if the kernel OOM killer terminates a heavy reconstruction job.
+OOMPolicy=continue
+OOMScoreAdjust=-200
+
+[Install]
+WantedBy=multi-user.target

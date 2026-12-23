@@ -40,10 +40,83 @@ def _find_openmvs_bin(name: str) -> Optional[str]:
     return None
 
 
+def _get_available_ram_gb() -> Optional[float]:
+    """Return available physical RAM in GiB (Linux/Windows, stdlib only)."""
+    try:
+        if os.name == "posix" and Path("/proc/meminfo").exists():
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    return round(int(line.split()[1]) / (1024 * 1024), 2)
+        elif os.name == "nt":
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return round(stat.ullAvailPhys / (1024**3), 2)
+    except Exception:
+        return None
+    return None
+
+
+def compute_safe_threads(
+    task: str,
+    max_image_size: int = 1920,
+    requested_threads: Optional[int] = None,
+    avail_ram_gb: Optional[float] = None,
+) -> int:
+    """Cap CPU threads based on available RAM to avoid OOM crashes on high-res jobs."""
+    base = max(1, requested_threads or os.cpu_count() or 4)
+    if has_nvidia_gpu():
+        return base
+    avail = _get_available_ram_gb() if avail_ram_gb is None else avail_ram_gb
+    if avail is None:
+        return base
+
+    reserve_gb = 1.5
+    if task == "extract":
+        if max_image_size >= 3200:
+            per_thread_gb = 2.2
+        elif max_image_size >= 2000:
+            per_thread_gb = 1.3
+        else:
+            per_thread_gb = 0.7
+    elif task == "match":
+        per_thread_gb = 0.8
+    else:
+        # OpenMVS densify / mesh / texture
+        per_thread_gb = 1.5 if max_image_size >= 2000 else 1.0
+
+    usable_gb = max(0.5, avail - reserve_gb)
+    budget = max(1, int(usable_gb // per_thread_gb))
+    chosen = min(base, budget)
+    if chosen < base:
+        print(
+            f"[mem] Capping {task} threads {base} -> {chosen} "
+            f"(avail RAM: {avail:.1f} GiB, max_image_size={max_image_size})",
+            flush=True,
+        )
+    return chosen
+
+
 def _run(cmd: list[str], cwd: Optional[Path] = None) -> None:
     print(f"[cmd] {' '.join(cmd)}", flush=True)
     env = os.environ.copy()
     env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    env.setdefault("MALLOC_ARENA_MAX", "2")
     subprocess.run(cmd, check=True, cwd=str(cwd) if cwd else None, env=env)
 
 
@@ -83,6 +156,8 @@ def run_colmap_sfm(
     sparse_dir.mkdir(parents=True, exist_ok=True)
 
     use_gpu = 1 if has_nvidia_gpu() else 0
+    extract_threads = compute_safe_threads("extract", max_image_size=max_image_size, requested_threads=threads)
+    match_threads = compute_safe_threads("match", max_image_size=max_image_size, requested_threads=threads)
     num_threads = threads or os.cpu_count() or 4
 
     fe_help = _colmap_help_text("feature_extractor")
@@ -101,7 +176,7 @@ def run_colmap_sfm(
     for flag, value in (
         (_pick_colmap_option(fe_help, "FeatureExtraction.max_image_size", "SiftExtraction.max_image_size", "ImageReader.max_image_size"), str(max_image_size)),
         (_pick_colmap_option(fe_help, "SiftExtraction.max_num_features", "FeatureExtraction.max_num_features"), str(max_num_features)),
-        (_pick_colmap_option(fe_help, "FeatureExtraction.num_threads", "SiftExtraction.num_threads"), str(num_threads)),
+        (_pick_colmap_option(fe_help, "FeatureExtraction.num_threads", "SiftExtraction.num_threads"), str(extract_threads)),
         (_pick_colmap_option(fe_help, "FeatureExtraction.use_gpu", "SiftExtraction.use_gpu"), str(use_gpu)),
     ):
         if flag:
@@ -119,7 +194,7 @@ def run_colmap_sfm(
     if matcher != "exhaustive":
         match_cmd += ["--SequentialMatching.overlap", "16"]
     for flag, value in (
-        (_pick_colmap_option(fm_help, "FeatureMatching.num_threads", "SiftMatching.num_threads"), str(num_threads)),
+        (_pick_colmap_option(fm_help, "FeatureMatching.num_threads", "SiftMatching.num_threads"), str(match_threads)),
         (_pick_colmap_option(fm_help, "FeatureMatching.use_gpu", "SiftMatching.use_gpu"), str(use_gpu)),
     ):
         if flag:
@@ -180,6 +255,7 @@ def run_reconstruction(
     number_views_fuse: int = 2,
     decimate: float = 1.0,
     texture_size: int = 4096,
+    threads: Optional[int] = None,
 ) -> ReconstructionResult:
     """Run full reconstruction using the best available backend on this host."""
     undist_dir = run_colmap_sfm(
@@ -188,6 +264,7 @@ def run_reconstruction(
         matcher=matcher,
         max_image_size=max_image_size,
         max_num_features=max_num_features,
+        threads=threads,
     )
 
     # Prefer OpenMVS when installed (supports CPU-only dense MVS + texturing)
@@ -199,6 +276,7 @@ def run_reconstruction(
     if interface_bin and densify_bin and mesh_bin and texture_bin:
         mvs_dir = work_dir / "openmvs"
         mvs_dir.mkdir(parents=True, exist_ok=True)
+        mvs_threads = compute_safe_threads("mvs", max_image_size=max_image_size, requested_threads=threads)
         _run(
             [
                 interface_bin,
@@ -222,7 +300,7 @@ def run_reconstruction(
                 "--number-views-fuse",
                 str(number_views_fuse),
                 "--max-threads",
-                str(os.cpu_count() or 4),
+                str(mvs_threads),
             ],
             cwd=mvs_dir,
         )
@@ -233,7 +311,7 @@ def run_reconstruction(
                 "-o",
                 str(mvs_dir / "scene_mesh.ply"),
                 "--max-threads",
-                str(os.cpu_count() or 4),
+                str(mvs_threads),
             ],
             cwd=mvs_dir,
         )
@@ -255,7 +333,7 @@ def run_reconstruction(
                 "--max-texture-size",
                 str(texture_size),
                 "--max-threads",
-                str(os.cpu_count() or 4),
+                str(mvs_threads),
             ],
             cwd=mvs_dir,
         )
