@@ -24,9 +24,11 @@ def repair_and_export_stl(
     if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
         raise ValueError(f"Input file does not contain a valid triangle mesh: {input_mesh}")
 
-    # Clean topology for CAD/slicer compatibility
-    mesh.remove_duplicate_faces()
-    mesh.remove_degenerate_faces()
+    # Clean topology for CAD/slicer compatibility (trimesh 4.x compatible)
+    if hasattr(mesh, "unique_faces"):
+        mesh.update_faces(mesh.unique_faces())
+    if hasattr(mesh, "nondegenerate_faces"):
+        mesh.update_faces(mesh.nondegenerate_faces())
     mesh.remove_unreferenced_vertices()
     trimesh.repair.fix_inversion(mesh)
     trimesh.repair.fix_normals(mesh)

@@ -218,47 +218,38 @@ def run_reconstruction(
                 mesh_bin,
                 str(mvs_dir / "scene_dense.mvs"),
                 "-o",
-                str(mvs_dir / "scene_mesh.mvs"),
+                str(mvs_dir / "scene_mesh.ply"),
             ],
             cwd=mvs_dir,
         )
-        active_mvs = mvs_dir / "scene_mesh.mvs"
-        if refine_bin:
-            _run(
-                [
-                    refine_bin,
-                    str(active_mvs),
-                    "-o",
-                    str(mvs_dir / "scene_mesh_refine.mvs"),
-                    "--max-face-area",
-                    "32",
-                ],
-                cwd=mvs_dir,
-            )
-            active_mvs = mvs_dir / "scene_mesh_refine.mvs"
+        mesh_ply = mvs_dir / "scene_mesh.ply"
         _run(
             [
                 texture_bin,
-                str(active_mvs),
+                str(mvs_dir / "scene.mvs"),
+                "--mesh-file",
+                str(mesh_ply),
                 "-o",
-                str(mvs_dir / "scene_textured.mvs"),
+                str(mvs_dir / "scene_textured"),
                 "--export-type",
-                "obj",
+                "glb",
                 "--resolution-level",
                 str(openmvs_resolution_level),
                 "--decimate",
-                "1.0",
+                "0.5",
+                "--max-threads",
+                str(os.cpu_count() or 4),
             ],
             cwd=mvs_dir,
         )
         dense_ply = mvs_dir / "scene_dense.ply"
-        textured_obj = mvs_dir / "scene_textured.obj"
+        textured_glb = mvs_dir / "scene_textured.glb"
         return ReconstructionResult(
             backend="colmap+openmvs",
             sparse_dir=undist_dir,
             dense_cloud=dense_ply if dense_ply.exists() else None,
-            textured_obj=textured_obj if textured_obj.exists() else None,
-            raw_mesh=textured_obj if textured_obj.exists() else None,
+            textured_obj=textured_glb if textured_glb.exists() else None,
+            raw_mesh=textured_glb if textured_glb.exists() else mesh_ply,
         )
 
     # Fallback: COLMAP CUDA dense MVS when an NVIDIA GPU is present
