@@ -29,11 +29,243 @@ SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 DATA_ROOT = Path(os.environ.get("V3D_OUTPUT_ROOT", Path.cwd() / "output")).resolve()
 DATA_ROOT.mkdir(parents=True, exist_ok=True)
+UPLOADS_ROOT = (DATA_ROOT / "_uploads").resolve()
+UPLOADS_ROOT.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="v3d Web Studio", version=__version__)
 
 _lock = threading.Lock()
 _active_procs: Dict[str, subprocess.Popen[str]] = {}
+
+
+def _safe_upload_dir(upload_id: str) -> Path:
+    if not JOB_ID_RE.match(upload_id):
+        raise HTTPException(status_code=400, detail="Invalid upload ID")
+    target = (UPLOADS_ROOT / upload_id).resolve()
+    if not target.is_relative_to(UPLOADS_ROOT) or target == UPLOADS_ROOT:
+        raise HTTPException(status_code=400, detail="Invalid upload path")
+    return target
+
+
+def _launch_job_from_dir(
+    job_id: str,
+    job_dir: Path,
+    input_target: Path,
+    saved_count: int,
+    name: str,
+    mode: str,
+    profile: str,
+    fmt_list: List[str],
+    target_size_mm: str = "",
+    axis: str = "max",
+    max_frames: str = "",
+    max_image_size: str = "",
+    max_num_features: str = "",
+    openmvs_level: str = "",
+    texture_size: str = "",
+    decimate: str = "",
+    drop_blurry: str = "0.0",
+) -> Dict[str, Any]:
+    cmd = [
+        sys.executable,
+        "-m",
+        "v3d.cli",
+        "run",
+        "-i",
+        str(input_target),
+        "-o",
+        str(job_dir),
+        "--mode",
+        mode,
+        "--profile",
+        profile,
+        "--formats",
+        ",".join(fmt_list),
+    ]
+    for flag, val in (
+        ("--target-size-mm", target_size_mm.strip()),
+        ("--axis", axis.strip() if target_size_mm.strip() else ""),
+        ("--max-frames", max_frames.strip()),
+        ("--max-image-size", max_image_size.strip()),
+        ("--max-num-features", max_num_features.strip()),
+        ("--openmvs-level", openmvs_level.strip()),
+        ("--texture-size", texture_size.strip()),
+        ("--decimate", decimate.strip()),
+        ("--drop-blurry", drop_blurry.strip() if input_target.is_dir() else ""),
+    ):
+        if val:
+            cmd += [flag, val]
+
+    meta: Dict[str, Any] = {
+        "id": job_id,
+        "name": name.strip() or job_id,
+        "status": "running",
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "input_type": "video" if input_target.is_file() else f"images ({saved_count})",
+        "mode": mode,
+        "profile": profile,
+        "formats": fmt_list,
+    }
+    _write_meta(job_dir, meta)
+
+    log_path = job_dir / "job.log"
+
+    def runner() -> None:
+        env = os.environ.copy()
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
+        with log_path.open("w", encoding="utf-8") as lf:
+            lf.write(f"$ {' '.join(cmd)}\n\n")
+            lf.flush()
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    env=env,
+                )
+                with _lock:
+                    _active_procs[job_id] = proc
+                rc = proc.wait()
+                meta["status"] = "done" if rc == 0 else "failed"
+                meta["exit_code"] = rc
+                lf.write(f"\n[fertig] Exit-Code: {rc}\n")
+            except Exception as exc:
+                meta["status"] = "failed"
+                meta["error"] = str(exc)
+                lf.write(f"\n[fehler] {exc}\n")
+            finally:
+                with _lock:
+                    _active_procs.pop(job_id, None)
+                meta["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                _write_meta(job_dir, meta)
+
+    threading.Thread(target=runner, daemon=True).start()
+    return meta
+
+
+@app.post("/api/uploads/init")
+def api_upload_init(
+    name: str = Form(""),
+    mode: str = Form("object"),
+    profile: str = Form("object-color"),
+    formats: str = Form("glb,blend,stl"),
+) -> Dict[str, Any]:
+    if mode not in ("object", "scene"):
+        raise HTTPException(status_code=400, detail="Ungültiger Modus.")
+    if profile not in DEFAULT_PROFILES:
+        raise HTTPException(status_code=400, detail="Unbekanntes Profil.")
+    try:
+        parse_formats(formats, ["glb", "blend"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", name.strip()).strip("_")[:32]
+    upload_id = f"{stamp}_{slug}" if slug else f"up_{stamp}_{int(time.time() * 1000) % 10000}"
+    up_dir = _safe_upload_dir(upload_id)
+    up_dir.mkdir(parents=True, exist_ok=True)
+    return {"upload_id": upload_id}
+
+
+@app.post("/api/uploads/{upload_id}/chunk")
+async def api_upload_chunk(
+    upload_id: str,
+    filename: str = Form(...),
+    chunk_index: int = Form(...),
+    chunk: UploadFile = File(...),
+) -> Dict[str, Any]:
+    up_dir = _safe_upload_dir(upload_id)
+    if not up_dir.exists():
+        raise HTTPException(status_code=404, detail="Upload session not found")
+    safe = _safe_filename(filename)
+    ext = Path(safe).suffix.lower()
+    if ext not in VIDEO_EXTS and ext not in SUPPORTED_IMAGE_EXTS:
+        raise HTTPException(status_code=400, detail=f"Nicht unterstützter Dateityp: {ext}")
+    file_parts_dir = up_dir / f"__parts_{safe}"
+    file_parts_dir.mkdir(parents=True, exist_ok=True)
+    part_path = file_parts_dir / f"{chunk_index:06d}.part"
+    with part_path.open("wb") as out:
+        while True:
+            buf = await chunk.read(1024 * 1024)
+            if not buf:
+                break
+            out.write(buf)
+    return {"ok": True, "chunk_index": chunk_index, "filename": safe}
+
+
+@app.post("/api/uploads/{upload_id}/complete")
+def api_upload_complete(
+    upload_id: str,
+    name: str = Form(""),
+    mode: str = Form("object"),
+    profile: str = Form("object-color"),
+    formats: str = Form("glb,blend,stl"),
+    target_size_mm: str = Form(""),
+    axis: str = Form("max"),
+    max_frames: str = Form(""),
+    max_image_size: str = Form(""),
+    max_num_features: str = Form(""),
+    openmvs_level: str = Form(""),
+    texture_size: str = Form(""),
+    decimate: str = Form(""),
+    drop_blurry: str = Form("0.0"),
+) -> Dict[str, Any]:
+    up_dir = _safe_upload_dir(upload_id)
+    if not up_dir.exists():
+        raise HTTPException(status_code=404, detail="Upload session not found")
+    try:
+        fmt_list = parse_formats(formats, ["glb", "blend"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    job_id = upload_id
+    job_dir = _safe_job_dir(job_id)
+    input_dir = job_dir / "input"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "exports").mkdir(parents=True, exist_ok=True)
+
+    saved_paths: List[Path] = []
+    for pdir in sorted(up_dir.glob("__parts_*")):
+        if not pdir.is_dir():
+            continue
+        safe_name = pdir.name[len("__parts_"):]
+        dst = input_dir / safe_name
+        with dst.open("wb") as out:
+            for part in sorted(pdir.glob("*.part")):
+                with part.open("rb") as pf:
+                    shutil.copyfileobj(pf, out, length=1024 * 1024)
+        saved_paths.append(dst)
+
+    shutil.rmtree(up_dir, ignore_errors=True)
+    if not saved_paths:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail="Keine hochgeladenen Daten gefunden.")
+
+    input_target = (
+        saved_paths[0]
+        if (len(saved_paths) == 1 and saved_paths[0].suffix.lower() in VIDEO_EXTS)
+        else input_dir
+    )
+    return _launch_job_from_dir(
+        job_id=job_id,
+        job_dir=job_dir,
+        input_target=input_target,
+        saved_count=len(saved_paths),
+        name=name,
+        mode=mode,
+        profile=profile,
+        fmt_list=fmt_list,
+        target_size_mm=target_size_mm,
+        axis=axis,
+        max_frames=max_frames,
+        max_image_size=max_image_size,
+        max_num_features=max_num_features,
+        openmvs_level=openmvs_level,
+        texture_size=texture_size,
+        decimate=decimate,
+        drop_blurry=drop_blurry,
+    )
 
 
 def _safe_job_dir(job_id: str) -> Path:
@@ -137,7 +369,7 @@ def api_system() -> Dict[str, Any]:
 def api_jobs() -> List[Dict[str, Any]]:
     jobs: List[Dict[str, Any]] = []
     for entry in sorted(DATA_ROOT.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if entry.is_dir() and JOB_ID_RE.match(entry.name):
+        if entry.is_dir() and not entry.name.startswith("_") and JOB_ID_RE.match(entry.name):
             jobs.append(_read_job_meta(entry))
     return jobs
 
@@ -517,55 +749,99 @@ async function loadSystem() {
   `;
 }
 
-function startJob() {
+async function startJob() {
   if (!selectedFiles.length) { alert('Bitte zuerst ein Video oder Fotos auswählen.'); return; }
   const formats = [...document.querySelectorAll('#fmtRow input:checked')].map(el=>el.value);
   if (!formats.length) { alert('Bitte mindestens ein Export-Format wählen.'); return; }
   const mode = document.querySelector('input[name="mode"]:checked').value;
-  const fd = new FormData();
-  for (const f of selectedFiles) fd.append('files', f);
-  fd.append('name', document.getElementById('jobName').value);
-  fd.append('mode', mode);
-  fd.append('profile', document.getElementById('profile').value);
-  fd.append('formats', formats.join(','));
-  fd.append('target_size_mm', document.getElementById('targetMm').value);
-  fd.append('axis', document.getElementById('axis').value);
-  fd.append('max_frames', document.getElementById('advFrames').value);
-  fd.append('max_image_size', document.getElementById('advSize').value);
-  fd.append('max_num_features', document.getElementById('advFeatures').value);
-  fd.append('openmvs_level', document.getElementById('advLevel').value);
-  fd.append('texture_size', document.getElementById('advTex').value);
-  fd.append('decimate', document.getElementById('advDec').value);
+  const name = document.getElementById('jobName').value;
+  const profile = document.getElementById('profile').value;
+  const fmtStr = formats.join(',');
 
   const btn = document.getElementById('startBtn');
   const prog = document.getElementById('uploadProg');
   const bar = document.getElementById('uploadBar');
   const msg = document.getElementById('startMsg');
-  btn.disabled = true; prog.style.display = 'block'; bar.style.width = '0%'; msg.textContent = 'Lade hoch...';
+  btn.disabled = true; prog.style.display = 'block'; bar.style.width = '0%'; msg.textContent = 'Initialisiere Upload...';
 
-  const xhr = new XMLHttpRequest();
-  xhr.open('POST', '/api/jobs');
-  xhr.upload.onprogress = e => {
-    if (e.lengthComputable) {
-      const pct = Math.round((e.loaded/e.total)*100);
-      bar.style.width = pct + '%';
-      msg.textContent = `Upload: ${pct}% (${(e.loaded/1048576).toFixed(1)} / ${(e.total/1048576).toFixed(1)} MB)`;
+  const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB (Cloudflare-safe)
+  const MAX_RETRIES = 3;
+  const totalBytes = selectedFiles.reduce((s, f) => s + f.size, 0) || 1;
+  let uploadedBytes = 0;
+
+  try {
+    const initFd = new FormData();
+    initFd.append('name', name);
+    initFd.append('mode', mode);
+    initFd.append('profile', profile);
+    initFd.append('formats', fmtStr);
+    const initRes = await fetch('/api/uploads/init', { method: 'POST', body: initFd });
+    if (!initRes.ok) throw new Error(await initRes.text() || `Init fehlgeschlagen (${initRes.status})`);
+    const { upload_id } = await initRes.json();
+
+    for (const file of selectedFiles) {
+      const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+      for (let idx = 0; idx < totalChunks; idx++) {
+        const start = idx * CHUNK_SIZE;
+        const end = Math.min(file.size, start + CHUNK_SIZE);
+        const blob = file.slice(start, end);
+
+        let ok = false;
+        let lastErr = null;
+        for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+          try {
+            const cfd = new FormData();
+            cfd.append('filename', file.name);
+            cfd.append('chunk_index', String(idx));
+            cfd.append('chunk', blob, file.name);
+            const r = await fetch(`/api/uploads/${encodeURIComponent(upload_id)}/chunk`, { method: 'POST', body: cfd });
+            if (!r.ok) throw new Error(await r.text() || `HTTP ${r.status}`);
+            ok = true;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (attempt < MAX_RETRIES) {
+              msg.textContent = `Chunk ${idx+1}/${totalChunks} fehlgeschlagen, retry ${attempt+1}/${MAX_RETRIES}...`;
+              await new Promise(res => setTimeout(res, 1000 * attempt));
+            }
+          }
+        }
+        if (!ok) throw lastErr || new Error(`Chunk ${idx+1}/${totalChunks} fehlgeschlagen`);
+
+        uploadedBytes += (end - start);
+        const pct = Math.min(100, Math.round((uploadedBytes / totalBytes) * 100));
+        bar.style.width = pct + '%';
+        msg.textContent = `Upload: ${pct}% (${(uploadedBytes/1048576).toFixed(1)} / ${(totalBytes/1048576).toFixed(1)} MB · Chunk ${idx+1}/${totalChunks})`;
+      }
     }
-  };
-  xhr.onload = () => {
+
+    msg.textContent = 'Setze Datei zusammen & starte Rekonstruktion...';
+    const doneFd = new FormData();
+    doneFd.append('name', name);
+    doneFd.append('mode', mode);
+    doneFd.append('profile', profile);
+    doneFd.append('formats', fmtStr);
+    doneFd.append('target_size_mm', document.getElementById('targetMm').value);
+    doneFd.append('axis', document.getElementById('axis').value);
+    doneFd.append('max_frames', document.getElementById('advFrames').value);
+    doneFd.append('max_image_size', document.getElementById('advSize').value);
+    doneFd.append('max_num_features', document.getElementById('advFeatures').value);
+    doneFd.append('openmvs_level', document.getElementById('advLevel').value);
+    doneFd.append('texture_size', document.getElementById('advTex').value);
+    doneFd.append('decimate', document.getElementById('advDec').value);
+
+    const doneRes = await fetch(`/api/uploads/${encodeURIComponent(upload_id)}/complete`, { method: 'POST', body: doneFd });
+    if (!doneRes.ok) throw new Error(await doneRes.text() || `Abschluss fehlgeschlagen (${doneRes.status})`);
+    const j = await doneRes.json();
+    msg.textContent = `Gestartet: ${j.id}`;
+    selectedFiles = []; fi.value = ''; document.getElementById('fileSummary').textContent = '';
+    loadJobs(); viewLog(j.id);
+  } catch (err) {
+    msg.textContent = `Fehler: ${err.message || err}`;
+  } finally {
     btn.disabled = false;
     prog.style.display = 'none';
-    if (xhr.status >= 200 && xhr.status < 300) {
-      const j = JSON.parse(xhr.responseText);
-      msg.textContent = `Gestartet: ${j.id}`;
-      selectedFiles = []; fi.value = ''; document.getElementById('fileSummary').textContent = '';
-      loadJobs(); viewLog(j.id);
-    } else {
-      msg.textContent = `Fehler: ${xhr.responseText}`;
-    }
-  };
-  xhr.onerror = () => { btn.disabled = false; prog.style.display = 'none'; msg.textContent = 'Upload fehlgeschlagen.'; };
-  xhr.send(fd);
+  }
 }
 
 async function loadJobs() {

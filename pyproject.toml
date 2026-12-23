@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "video-to-3d-pipeline"
-version = "0.4.0"
+version = "0.4.1"
 description = "Configurable Video/Images-to-3D photogrammetry pipeline, desktop GUI, and private web UI."
 readme = "README.md"
 license = "MIT"
